@@ -17,8 +17,10 @@ MAX_SUMMARIES_PER_RUN = 10
 # Used only when the primary provider's quota is known exhausted and a fallback is
 # configured - Workers AI's real, measured cost for this workload (~2-3 neurons/call
 # against a 10,000/day budget) leaves far more headroom than OpenRouter's 50/day ever
-# did, so this can safely be larger than MAX_SUMMARIES_PER_RUN.
-MAX_FALLBACK_SUMMARIES_PER_RUN = 50
+# did. Sized deliberately high (not just "bigger than 50") to let a backlog of stale
+# pending articles actually drain in a handful of runs rather than trickle out over
+# weeks - 1000 calls costs ~2,000-3,000 neurons, well inside the 10,000/day ceiling.
+MAX_FALLBACK_SUMMARIES_PER_RUN = 1000
 
 
 def build_fallback_client() -> AIProviderClient | None:
