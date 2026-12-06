@@ -29,6 +29,8 @@ This preserves the actual guarantee that matters — the API never blocks on ing
 
 Ollama (local dev's AI provider) is a persistent local server process — not something a free-tier host runs either. Production uses **OpenRouter** instead (`AI_PROVIDER=openrouter`), a free-tier-model-backed, OpenAI-compatible API — a config change, not an application-code change, since summarization already sits behind a swappable `AIProviderClient` interface. See `docs/architecture.md`'s AI-provider section.
 
+**Fallback provider: Cloudflare Workers AI.** OpenRouter's free tier hard-caps at 50 requests/day across all free models — real demand has run close to or above that (see Part 5 below). `backend/scripts/run_production_pipeline.py` builds a `WorkersAIClient` (same `AIProviderClient` shape, same prompt/parsing code shared via `ai_provider.py`) whenever `CLOUDFLARE_ACCOUNT_ID`/`CLOUDFLARE_API_TOKEN` are configured, and reaches for it per-article whenever OpenRouter fails outright, or for the whole run once OpenRouter's daily quota is confirmed exhausted (`MAX_FALLBACK_SUMMARIES_PER_RUN = 50`, against Workers AI's free 10,000-neurons/day budget — measured at ~2-3 neurons per real summarization call with `@cf/meta/llama-3.1-8b-instruct-fp8-fast`, so far more headroom than OpenRouter ever had). This is opt-in: without the two Cloudflare env vars set, `build_fallback_client()` returns `None` and the pipeline behaves exactly as it did before this feature existed.
+
 ## Environment variables
 
 Set on both the Render backend service and the GitHub Actions workflow (as repository secrets, prefixed `PROD_` there):
@@ -41,6 +43,9 @@ JWT_SECRET_KEY=<random, generated separately from local dev's>
 AI_PROVIDER=openrouter
 OPENROUTER_API_KEY=<OpenRouter API key>
 OPENROUTER_MODEL=nvidia/nemotron-3-ultra-550b-a55b:free
+CLOUDFLARE_ACCOUNT_ID=<Cloudflare account ID, fallback provider>
+CLOUDFLARE_API_TOKEN=<Cloudflare API token, Workers AI Read + Write>
+WORKERS_AI_MODEL=@cf/meta/llama-3.1-8b-instruct-fp8-fast
 CORS_ORIGINS=<the real deployed frontend URL>
 ```
 
@@ -50,7 +55,7 @@ CORS_ORIGINS=<the real deployed frontend URL>
 
 1. **Neon**: create a project, run `flask db upgrade` against its connection string (`DATABASE_URL=<neon-url> flask db upgrade` from `backend/`), then seed sources (`python -m scripts.seed_sources`).
 2. **Render**: New Web Service → connect the repo → Root Directory `backend` → Docker (auto-detected, no command override needed — the `Dockerfile`'s own `CMD` already runs `gunicorn`) → add the environment variables above.
-3. **GitHub Actions**: add the four `PROD_*` secrets under the repo's Settings → Secrets and variables → Actions. The workflow only starts actually firing on schedule once it's merged to `main` — `workflow_dispatch` (manual "Run workflow") works from a feature branch for testing first.
+3. **GitHub Actions**: add the `PROD_*` secrets (`PROD_DATABASE_URL`, `PROD_SECRET_KEY`, `PROD_JWT_SECRET_KEY`, `PROD_OPENROUTER_API_KEY`, and — for the Workers AI fallback — `PROD_CLOUDFLARE_ACCOUNT_ID`/`PROD_CLOUDFLARE_API_TOKEN`) under the repo's Settings → Secrets and variables → Actions. The workflow only starts actually firing on schedule once it's merged to `main` — `workflow_dispatch` (manual "Run workflow") works from a feature branch for testing first.
 4. **Vercel**: New Project → import the repo → Root Directory `frontend` → one env var, `VITE_API_BASE_URL=<render-backend-url>/api`.
 5. Update Render's `CORS_ORIGINS` to the real Vercel URL once it's known (there's a real chicken-and-egg order here — the backend needs to exist before Vercel can point at it, and CORS needs Vercel's URL, so this is always a two-pass step).
 
@@ -62,6 +67,7 @@ CORS_ORIGINS=<the real deployed frontend URL>
 - **A run that summarizes nothing now fails visibly.** `scripts/run_production_pipeline.py` exits non-zero when it attempted summaries and none succeeded, so a red run in the Actions tab means something systemic broke (model retired, key revoked, provider down) — individual failures still don't turn it red. It only helps if someone looks: check that GitHub's Actions notifications are enabled for the account.
 - **Dependencies that change behavior are pinned.** `SQLAlchemy` and `alembic` are pinned in `backend/requirements.txt` because an unpinned SQLAlchemy 2.1 silently changed the default Postgres driver and broke every fresh install (CI, Docker builds) while an older local environment kept working.
 - **A one-time data seed.** The 137 articles present at initial deploy were copied from local dev (`scripts/copy_articles_to_production.py`) so the demo didn't start empty — everything since then is live, real ingestion.
+- **`failed` articles need a deliberate reset.** Nothing in the pipeline retries a `summary_status="failed"` article on its own — `backend/scripts/reset_stale_failed_articles.py` resets a batch back to `pending` (oldest-published first, `--limit`/`--dry-run` flags). Deliberately not run in one shot: dumping a large historical backlog back in at once would itself burn a full day's quota on old debris instead of new articles. See Part 5 below.
 
 ## Post-launch incidents
 
@@ -72,6 +78,8 @@ CORS_ORIGINS=<the real deployed frontend URL>
 **Part 3 — the actual cause of the high failure rate (Oct 11).** With part 2's fix still unmerged, roughly half of all scheduled runs were failing on the identical `429` error. The real cause: OpenRouter caps free-model usage at a hard **50 requests per calendar day**, shared across every free model. At a 25-article-per-run cap and roughly ten runs a day, two runs could exhaust the whole day's allowance — every run after that failed by certainty, not bad luck. Fixed by checking the real remaining quota (`GET /api/v1/key`) before attempting anything, capping each run's work to what's actually available, and treating a known-zero quota as "nothing to do" rather than a failure. The per-run cap also dropped from 25 to 10 as a more conservative fallback for when the live check itself is unavailable.
 
 **Part 4 — the part 3 fix was never actually merged, plus a third model retirement (Oct 20–28).** The quota-check code from part 3 had been written and verified against production, but the branch carrying it was never committed and merged — so every scheduled run kept executing the old code for weeks. On top of that, the free model in use (`nvidia/nemotron-3-super-120b-a12b:free`) was retired by OpenRouter, the same `404` signature as part 1's original incident. Combined, this produced 8 straight days (Oct 20–28) of zero new summaries — worse than any prior incident, and directly attributable to a fix that existed only in conversation history, not in the repository. Fixed by actually merging all of parts 3 and 4's code, and replacing the retired model with a verified working one (`nvidia/nemotron-3-ultra-550b-a55b:free`). The lesson that mattered most here wasn't technical: verifying a fix and shipping a fix are two different claims, and only one of them protects production.
+
+**Part 5 — a real, growing capacity shortfall, surfaced by the health monitor's first run (Dec 6).** The monitor's very first check (see below) reported 1,922 pending articles, the oldest ~48 *days* old against a 48-hour threshold. Investigated with read-only production queries rather than assumed, and found two distinct, separately-caused problems: (a) 2,009 `failed` articles, 87% of which were dead debris from Part 1's Aug 24–Sep 26 outage — nothing retries a `failed` article, and the deliberate reset that incident's writeup called for had never actually happened; (b) 1,922 genuinely live `pending` articles, zero from August, growing every month since — a real capacity shortfall, not stale debris, since the volume of articles actually needing summarization has been running close to or above OpenRouter's 50-requests/day cap. Fixed in two parts, deliberately sequenced: added Cloudflare Workers AI as a fallback provider (above) first, so the pipeline has real extra daily capacity; only once that capacity existed did it make sense to start re-queuing the old `failed` debris with `reset_stale_failed_articles.py` — resetting it first would have let that debris outrank genuinely new articles for the same scarce OpenRouter quota, thanks to Part 2's own "failed-at-least-once outranks recency" fix, actively worsening the live backlog in the meantime.
 
 ## Independent health monitoring
 
