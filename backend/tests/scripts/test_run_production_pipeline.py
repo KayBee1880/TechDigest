@@ -29,6 +29,19 @@ def mock_ai_provider():
         yield mock_fn
 
 
+@pytest.fixture(autouse=True)
+def no_fallback_credentials(monkeypatch):
+    # Same reasoning as mock_ai_provider, for the same real-environment-leakage reason:
+    # this development machine's own .env has real CLOUDFLARE_ACCOUNT_ID/API_TOKEN values
+    # (for manual verification against the real Workers AI API), which would otherwise
+    # make build_fallback_client() return a real client here and nowhere else (e.g. CI),
+    # silently changing this suite's behavior depending on whose machine runs it. Clearing
+    # the env vars (rather than mocking build_fallback_client itself) keeps that function's
+    # real implementation directly unit-testable below.
+    monkeypatch.delenv("CLOUDFLARE_ACCOUNT_ID", raising=False)
+    monkeypatch.delenv("CLOUDFLARE_API_TOKEN", raising=False)
+
+
 def _make_source(name="Test Source", is_active=True):
     source = ArticleSource(
         name=name, source_type="rss", url=f"https://example.com/{name}", is_active=is_active
@@ -174,6 +187,94 @@ def test_unknown_quota_falls_back_to_the_static_cap(mock_service_cls, mock_ai_pr
     attempted, _ = pipeline.run_pipeline()
 
     assert attempted == 2
+
+
+def test_build_fallback_client_returns_none_without_credentials(monkeypatch):
+    monkeypatch.delenv("CLOUDFLARE_ACCOUNT_ID", raising=False)
+    monkeypatch.delenv("CLOUDFLARE_API_TOKEN", raising=False)
+
+    assert pipeline.build_fallback_client() is None
+
+
+def test_build_fallback_client_returns_workers_ai_client_when_configured(monkeypatch):
+    monkeypatch.setenv("CLOUDFLARE_ACCOUNT_ID", "acct-123")
+    monkeypatch.setenv("CLOUDFLARE_API_TOKEN", "token-456")
+
+    client = pipeline.build_fallback_client()
+
+    assert client is not None
+    assert client.name == "workers_ai"
+    assert client.account_id == "acct-123"
+    assert client.api_token == "token-456"
+
+
+@patch("scripts.run_production_pipeline.SummarizationService")
+def test_summarize_one_falls_through_to_fallback_when_primary_fails(mock_service_cls, app):
+    source = _make_source()
+    article = _make_article(source, "a")
+    primary = Mock()
+    fallback = Mock()
+    mock_service_cls.return_value.summarize.side_effect = [RuntimeError("primary down"), None]
+
+    result = pipeline.summarize_one(article, [primary, fallback])
+
+    assert result is True
+    clients_used = [call.kwargs["client"] for call in mock_service_cls.call_args_list]
+    assert clients_used == [primary, fallback]
+    assert ProcessingFailure.query.filter_by(article_id=article.id).count() == 0
+
+
+@patch("scripts.run_production_pipeline.SummarizationService")
+def test_summarize_one_logs_failure_when_every_client_in_the_chain_fails(mock_service_cls, app):
+    source = _make_source()
+    article = _make_article(source, "a")
+    mock_service_cls.return_value.summarize.side_effect = [
+        RuntimeError("primary down"),
+        RuntimeError("fallback down too"),
+    ]
+
+    result = pipeline.summarize_one(article, [Mock(), Mock()])
+
+    assert result is False
+    db.session.refresh(article)
+    assert article.summary_status == "pending"
+    failure = ProcessingFailure.query.filter_by(article_id=article.id).one()
+    assert "fallback down too" in failure.error_message
+
+
+@patch("scripts.run_production_pipeline.build_fallback_client")
+@patch("scripts.run_production_pipeline.SummarizationService")
+def test_run_pipeline_uses_the_fallback_exclusively_once_primary_quota_is_exhausted(
+    mock_service_cls, mock_build_fallback, mock_ai_provider, app
+):
+    mock_ai_provider.return_value = Mock(remaining_free_requests=lambda: 0)
+    fallback = Mock()
+    mock_build_fallback.return_value = fallback
+    source = _make_source()
+    _make_article(source, "a")
+
+    attempted, succeeded = pipeline.run_pipeline()
+
+    assert (attempted, succeeded) == (1, 1)
+    clients_used = [call.kwargs["client"] for call in mock_service_cls.call_args_list]
+    assert clients_used == [fallback]  # primary never even attempted
+
+
+@patch("scripts.run_production_pipeline.SummarizationService")
+def test_run_pipeline_still_skips_summarization_when_quota_exhausted_and_no_fallback(
+    mock_service_cls, mock_ai_provider, app
+):
+    # no_fallback_credentials (autouse) already clears the Cloudflare env vars, so
+    # build_fallback_client() genuinely returns None here - unchanged behavior from
+    # before this feature existed, the same scenario test_zero_remaining_quota_... covers.
+    mock_ai_provider.return_value = Mock(remaining_free_requests=lambda: 0)
+    source = _make_source()
+    _make_article(source, "a")
+
+    attempted, succeeded = pipeline.run_pipeline()
+
+    assert (attempted, succeeded) == (0, 0)
+    mock_service_cls.assert_not_called()
 
 
 @patch("scripts.run_production_pipeline.SummarizationService")

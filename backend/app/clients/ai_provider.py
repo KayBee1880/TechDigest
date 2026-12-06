@@ -64,4 +64,13 @@ def get_ai_provider_client() -> AIProviderClient:
             model=os.environ.get("OPENROUTER_MODEL", "nvidia/nemotron-3-ultra-550b-a55b:free"),
         )
 
+    if provider == "workers_ai":
+        from app.clients.workers_ai import WorkersAIClient
+
+        return WorkersAIClient(
+            account_id=os.environ["CLOUDFLARE_ACCOUNT_ID"],
+            api_token=os.environ["CLOUDFLARE_API_TOKEN"],
+            model=os.environ.get("WORKERS_AI_MODEL", "@cf/meta/llama-3.1-8b-instruct-fp8-fast"),
+        )
+
     raise ValueError(f"Unsupported AI_PROVIDER: {provider!r}")

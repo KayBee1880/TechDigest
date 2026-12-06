@@ -31,6 +31,9 @@ jobs:
           AI_PROVIDER: openrouter
           OPENROUTER_API_KEY: ${{ secrets.PROD_OPENROUTER_API_KEY }}
           OPENROUTER_MODEL: nvidia/nemotron-3-ultra-550b-a55b:free
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.PROD_CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.PROD_CLOUDFLARE_API_TOKEN }}
+          WORKERS_AI_MODEL: "@cf/meta/llama-3.1-8b-instruct-fp8-fast"
           SECRET_KEY: ${{ secrets.PROD_SECRET_KEY }}
           JWT_SECRET_KEY: ${{ secrets.PROD_JWT_SECRET_KEY }}
         run: python -m scripts.run_production_pipeline

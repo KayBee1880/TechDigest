@@ -1,9 +1,10 @@
+import os
 import sys
 
 from sqlalchemy import func
 
 from app import create_app
-from app.clients.ai_provider import get_ai_provider_client
+from app.clients.ai_provider import AIProviderClient, get_ai_provider_client
 from app.extensions import db
 from app.models import Article, ArticleSource, ProcessingFailure
 from app.services.news_ingestion_service import NewsIngestionService
@@ -13,10 +14,49 @@ MAX_ATTEMPTS = 5
 # A static ceiling, kept deliberately conservative: it's the fallback for when the live
 # quota check below can't run at all, not the primary mechanism for respecting it.
 MAX_SUMMARIES_PER_RUN = 10
+# Used only when the primary provider's quota is known exhausted and a fallback is
+# configured - Workers AI's real, measured cost for this workload (~2-3 neurons/call
+# against a 10,000/day budget) leaves far more headroom than OpenRouter's 50/day ever
+# did, so this can safely be larger than MAX_SUMMARIES_PER_RUN.
+MAX_FALLBACK_SUMMARIES_PER_RUN = 50
 
 
-def summarize_one(article: Article) -> bool | None:
-    """True if summarized, False if the attempt failed, None if nothing was attempted."""
+def build_fallback_client() -> AIProviderClient | None:
+    """A Workers AI client, if credentials for it are configured; None otherwise (e.g.
+    local dev, or before the Cloudflare side of this feature is set up) - this feature
+    is opt-in, not required for the pipeline to keep working as it already did."""
+    account_id = os.environ.get("CLOUDFLARE_ACCOUNT_ID")
+    api_token = os.environ.get("CLOUDFLARE_API_TOKEN")
+    if not account_id or not api_token:
+        return None
+
+    from app.clients.workers_ai import WorkersAIClient
+
+    return WorkersAIClient(
+        account_id=account_id,
+        api_token=api_token,
+        model=os.environ.get("WORKERS_AI_MODEL", "@cf/meta/llama-3.1-8b-instruct-fp8-fast"),
+    )
+
+
+def build_client_chain(fallback: AIProviderClient | None, primary_quota_exhausted: bool) -> list:
+    """Clients to try, in order, for this run. Skips the primary entirely once its quota
+    is already known to be exhausted - calling it anyway would just be a guaranteed-to-fail
+    request burning a retry slot for nothing."""
+    if primary_quota_exhausted and fallback is not None:
+        return [fallback]
+
+    chain = [get_ai_provider_client()]
+    if fallback is not None:
+        chain.append(fallback)
+    return chain
+
+
+def summarize_one(article: Article, clients: list) -> bool | None:
+    """True if summarized, False if every client in the chain failed, None if nothing
+    was attempted. Tries each client in order - so a per-article failure on the primary
+    (a rate-limit spike, a transient error) falls through to the fallback immediately,
+    not just when the primary's whole-day quota is known exhausted in advance."""
     if article.summary_status == "completed":
         return None
 
@@ -26,27 +66,31 @@ def summarize_one(article: Article) -> bool | None:
         return None
 
     attempt_number = ProcessingFailure.query.filter_by(article_id=article.id).count() + 1
+    last_exc: Exception | None = None
 
-    try:
-        SummarizationService().summarize(article)
-        print(f"{article.id}: {article.title!r} -> {article.category}")
-        return True
-    except Exception as exc:
-        db.session.add(
-            ProcessingFailure(
-                article_id=article.id, attempt_number=attempt_number, error_message=str(exc)
-            )
+    for client in clients:
+        try:
+            SummarizationService(client=client).summarize(article)
+            print(f"{article.id}: {article.title!r} -> {article.category} (via {client.name})")
+            return True
+        except Exception as exc:
+            last_exc = exc
+
+    db.session.add(
+        ProcessingFailure(
+            article_id=article.id, attempt_number=attempt_number, error_message=str(last_exc)
         )
-        if attempt_number >= MAX_ATTEMPTS:
-            article.summary_status = "failed"
-        db.session.commit()
-        print(f"{article.id}: {article.title!r} -> FAILED attempt {attempt_number} ({exc})")
-        return False
+    )
+    if attempt_number >= MAX_ATTEMPTS:
+        article.summary_status = "failed"
+    db.session.commit()
+    print(f"{article.id}: {article.title!r} -> FAILED attempt {attempt_number} ({last_exc})")
+    return False
 
 
 def remaining_free_requests() -> int | None:
-    """How many free-tier AI requests are left today, if the configured provider can
-    report that (currently only OpenRouter can); None if unknown, e.g. local dev's
+    """How many free-tier AI requests are left today, if the configured primary provider
+    can report that (currently only OpenRouter can); None if unknown, e.g. local dev's
     Ollama, which has no such quota, or the check itself failing."""
     client = get_ai_provider_client()
     check = getattr(client, "remaining_free_requests", None)
@@ -97,19 +141,31 @@ def run_pipeline() -> tuple[int, int]:
     ).update({"summary_status": "unavailable"}, synchronize_session=False)
     db.session.commit()
 
+    fallback = build_fallback_client()
+    if fallback is not None:
+        print(f"Fallback provider configured: {fallback.name}")
+
     budget = MAX_SUMMARIES_PER_RUN
     remaining = remaining_free_requests()
+    primary_quota_exhausted = False
     if remaining is not None:
         print(f"OpenRouter free-tier requests remaining today: {remaining}")
-        budget = min(budget, remaining)
+        if remaining > 0:
+            budget = min(budget, remaining)
+        elif fallback is not None:
+            primary_quota_exhausted = True
+            budget = MAX_FALLBACK_SUMMARIES_PER_RUN
+        else:
+            budget = 0
 
+    clients = build_client_chain(fallback, primary_quota_exhausted)
     pending = select_pending(budget)
     if budget == 0:
         print("No free-tier quota remaining today - skipping summarization this run.")
     else:
         print(f"Summarizing {len(pending)} pending article(s) (retries first, then newest)...")
 
-    results = [summarize_one(article) for article in pending]
+    results = [summarize_one(article, clients) for article in pending]
     attempted = sum(1 for r in results if r is not None)
     succeeded = sum(1 for r in results if r)
     print(f"Summarized {succeeded} of {attempted} attempted.")
