@@ -7,6 +7,7 @@ from app.clients.ai_provider import (
 )
 from app.clients.ollama import OllamaClient
 from app.clients.openrouter import OpenRouterClient
+from app.clients.workers_ai import WorkersAIClient
 
 CATEGORIES = {
     "Security": "vulnerabilities, exploits, breaches",
@@ -62,6 +63,27 @@ def test_get_ai_provider_client_returns_openrouter_client(monkeypatch):
 def test_get_ai_provider_client_raises_for_missing_openrouter_key(monkeypatch):
     monkeypatch.setenv("AI_PROVIDER", "openrouter")
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+
+    with pytest.raises(KeyError):
+        get_ai_provider_client()
+
+
+def test_get_ai_provider_client_returns_workers_ai_client(monkeypatch):
+    monkeypatch.setenv("AI_PROVIDER", "workers_ai")
+    monkeypatch.setenv("CLOUDFLARE_ACCOUNT_ID", "acct-123")
+    monkeypatch.setenv("CLOUDFLARE_API_TOKEN", "test-token")
+
+    client = get_ai_provider_client()
+
+    assert isinstance(client, WorkersAIClient)
+    assert client.account_id == "acct-123"
+    assert client.api_token == "test-token"
+
+
+def test_get_ai_provider_client_raises_for_missing_workers_ai_credentials(monkeypatch):
+    monkeypatch.setenv("AI_PROVIDER", "workers_ai")
+    monkeypatch.delenv("CLOUDFLARE_ACCOUNT_ID", raising=False)
+    monkeypatch.delenv("CLOUDFLARE_API_TOKEN", raising=False)
 
     with pytest.raises(KeyError):
         get_ai_provider_client()
