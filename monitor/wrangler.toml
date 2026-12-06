@@ -9,4 +9,5 @@ crons = ["*/30 * * * *"]
 
 [[kv_namespaces]]
 binding = "BACKLOG_HISTORY"
-id = "REPLACE_WITH_REAL_KV_NAMESPACE_ID"
+id = "1df35c0b18bb4b8c994779079f0338ac"
+preview_id = "59f61ecb2e684546b454c48aee811627"
