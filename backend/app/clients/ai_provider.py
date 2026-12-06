@@ -61,7 +61,7 @@ def get_ai_provider_client() -> AIProviderClient:
 
         return OpenRouterClient(
             api_key=os.environ["OPENROUTER_API_KEY"],
-            model=os.environ.get("OPENROUTER_MODEL", "nvidia/nemotron-3-super-120b-a12b:free"),
+            model=os.environ.get("OPENROUTER_MODEL", "nvidia/nemotron-3-ultra-550b-a55b:free"),
         )
 
     raise ValueError(f"Unsupported AI_PROVIDER: {provider!r}")

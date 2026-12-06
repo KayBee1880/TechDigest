@@ -103,3 +103,41 @@ def test_summarize_falls_back_when_response_is_not_valid_json(mock_post):
 
     assert result.summary == "Not JSON at all, just plain text."
     assert result.category == "Other"
+
+
+@patch("app.clients.openrouter.requests.get")
+def test_remaining_free_requests_reads_the_quota_from_key_info(mock_get):
+    mock_get.return_value = Mock(
+        json=Mock(
+            return_value={
+                "data": {
+                    "free_model_daily_requests": {"used": 37, "limit": 50, "remaining": 13}
+                }
+            }
+        )
+    )
+
+    client = OpenRouterClient(api_key="test-key", model="some-model")
+
+    assert client.remaining_free_requests() == 13
+    called_url, called_kwargs = mock_get.call_args
+    assert called_url[0] == "https://openrouter.ai/api/v1/key"
+    assert called_kwargs["headers"]["Authorization"] == "Bearer test-key"
+
+
+@patch("app.clients.openrouter.requests.get")
+def test_remaining_free_requests_returns_none_when_quota_is_not_reported(mock_get):
+    mock_get.return_value = Mock(json=Mock(return_value={"data": {}}))
+
+    client = OpenRouterClient(api_key="test-key", model="some-model")
+
+    assert client.remaining_free_requests() is None
+
+
+@patch("app.clients.openrouter.requests.get")
+def test_remaining_free_requests_returns_none_on_a_failed_lookup(mock_get):
+    mock_get.side_effect = RuntimeError("network error")
+
+    client = OpenRouterClient(api_key="test-key", model="some-model")
+
+    assert client.remaining_free_requests() is None

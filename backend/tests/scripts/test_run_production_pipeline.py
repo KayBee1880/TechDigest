@@ -1,5 +1,5 @@
 from datetime import timedelta
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -16,6 +16,17 @@ def mock_ingestion():
     # keeps this file at zero live network calls like the rest of the suite.
     with patch("scripts.run_production_pipeline.NewsIngestionService") as mock_cls:
         yield mock_cls.return_value
+
+
+@pytest.fixture(autouse=True)
+def mock_ai_provider():
+    # Keeps the quota check deterministic regardless of this machine's real AI_PROVIDER
+    # env var: a plain Mock with no remaining_free_requests attribute behaves like
+    # OllamaClient (no such concept), so run_pipeline() always falls back to the static
+    # cap unless a test explicitly configures otherwise - same reason mock_ingestion exists.
+    with patch("scripts.run_production_pipeline.get_ai_provider_client") as mock_fn:
+        mock_fn.return_value = Mock(spec=["name"])
+        yield mock_fn
 
 
 def _make_source(name="Test Source", is_active=True):
@@ -119,6 +130,50 @@ def test_an_article_that_already_failed_is_retried_before_a_newer_untried_one(
     pipeline.run_pipeline()
 
     assert summarized == [already_failed.id]
+
+
+@patch("scripts.run_production_pipeline.SummarizationService")
+def test_known_remaining_quota_caps_the_batch_below_the_static_ceiling(
+    mock_service_cls, mock_ai_provider, app
+):
+    mock_ai_provider.return_value = Mock(remaining_free_requests=lambda: 2)
+    source = _make_source()
+    for i in range(5):
+        _make_article(source, f"a{i}")
+
+    attempted, _ = pipeline.run_pipeline()
+
+    assert attempted == 2
+
+
+@patch("scripts.run_production_pipeline.SummarizationService")
+def test_zero_remaining_quota_skips_summarization_without_failing_the_job(
+    mock_service_cls, mock_ai_provider, app
+):
+    # A known-exhausted daily quota is an expected condition, not a bug - the job must not
+    # even attempt (which would just generate guaranteed 429s) and must not go red for it.
+    mock_ai_provider.return_value = Mock(remaining_free_requests=lambda: 0)
+    source = _make_source()
+    _make_article(source, "a")
+
+    attempted, succeeded = pipeline.run_pipeline()
+
+    assert (attempted, succeeded) == (0, 0)
+    assert pipeline.exit_code(attempted, succeeded) == 0
+    mock_service_cls.return_value.summarize.assert_not_called()
+
+
+@patch("scripts.run_production_pipeline.MAX_SUMMARIES_PER_RUN", 2)
+@patch("scripts.run_production_pipeline.SummarizationService")
+def test_unknown_quota_falls_back_to_the_static_cap(mock_service_cls, mock_ai_provider, app):
+    mock_ai_provider.return_value = Mock(spec=["name"])  # no remaining_free_requests at all
+    source = _make_source()
+    for i in range(5):
+        _make_article(source, f"a{i}")
+
+    attempted, _ = pipeline.run_pipeline()
+
+    assert attempted == 2
 
 
 @patch("scripts.run_production_pipeline.SummarizationService")

@@ -3,13 +3,16 @@ import sys
 from sqlalchemy import func
 
 from app import create_app
+from app.clients.ai_provider import get_ai_provider_client
 from app.extensions import db
 from app.models import Article, ArticleSource, ProcessingFailure
 from app.services.news_ingestion_service import NewsIngestionService
 from app.services.summarization_service import SummarizationService
 
 MAX_ATTEMPTS = 5
-MAX_SUMMARIES_PER_RUN = 25
+# A static ceiling, kept deliberately conservative: it's the fallback for when the live
+# quota check below can't run at all, not the primary mechanism for respecting it.
+MAX_SUMMARIES_PER_RUN = 10
 
 
 def summarize_one(article: Article) -> bool | None:
@@ -39,6 +42,15 @@ def summarize_one(article: Article) -> bool | None:
         db.session.commit()
         print(f"{article.id}: {article.title!r} -> FAILED attempt {attempt_number} ({exc})")
         return False
+
+
+def remaining_free_requests() -> int | None:
+    """How many free-tier AI requests are left today, if the configured provider can
+    report that (currently only OpenRouter can); None if unknown, e.g. local dev's
+    Ollama, which has no such quota, or the check itself failing."""
+    client = get_ai_provider_client()
+    check = getattr(client, "remaining_free_requests", None)
+    return check() if check is not None else None
 
 
 def select_pending(limit: int) -> list[Article]:
@@ -85,8 +97,17 @@ def run_pipeline() -> tuple[int, int]:
     ).update({"summary_status": "unavailable"}, synchronize_session=False)
     db.session.commit()
 
-    pending = select_pending(MAX_SUMMARIES_PER_RUN)
-    print(f"Summarizing {len(pending)} pending article(s) (retries first, then newest)...")
+    budget = MAX_SUMMARIES_PER_RUN
+    remaining = remaining_free_requests()
+    if remaining is not None:
+        print(f"OpenRouter free-tier requests remaining today: {remaining}")
+        budget = min(budget, remaining)
+
+    pending = select_pending(budget)
+    if budget == 0:
+        print("No free-tier quota remaining today - skipping summarization this run.")
+    else:
+        print(f"Summarizing {len(pending)} pending article(s) (retries first, then newest)...")
 
     results = [summarize_one(article) for article in pending]
     attempted = sum(1 for r in results if r is not None)
