@@ -13,6 +13,7 @@ This is the real, verified setup — every step below was actually run against t
 | Scheduled ingestion | GitHub Actions | Runs ingestion + AI summarization — scheduled every 15 minutes, in practice every few hours (measured; see limitations) |
 | Frontend | [Vercel](https://vercel.com) | Static Vite build |
 | Redis | [Upstash](https://upstash.com) | Provisioned, currently **unused** — see below |
+| Health monitoring | [Cloudflare Workers](https://workers.cloudflare.com) | Independent, read-only health checks every 30 minutes — see below |
 
 ## Why this doesn't mirror local dev's architecture exactly
 
@@ -71,3 +72,18 @@ CORS_ORIGINS=<the real deployed frontend URL>
 **Part 3 — the actual cause of the high failure rate (Oct 11).** With part 2's fix still unmerged, roughly half of all scheduled runs were failing on the identical `429` error. The real cause: OpenRouter caps free-model usage at a hard **50 requests per calendar day**, shared across every free model. At a 25-article-per-run cap and roughly ten runs a day, two runs could exhaust the whole day's allowance — every run after that failed by certainty, not bad luck. Fixed by checking the real remaining quota (`GET /api/v1/key`) before attempting anything, capping each run's work to what's actually available, and treating a known-zero quota as "nothing to do" rather than a failure. The per-run cap also dropped from 25 to 10 as a more conservative fallback for when the live check itself is unavailable.
 
 **Part 4 — the part 3 fix was never actually merged, plus a third model retirement (Oct 20–28).** The quota-check code from part 3 had been written and verified against production, but the branch carrying it was never committed and merged — so every scheduled run kept executing the old code for weeks. On top of that, the free model in use (`nvidia/nemotron-3-super-120b-a12b:free`) was retired by OpenRouter, the same `404` signature as part 1's original incident. Combined, this produced 8 straight days (Oct 20–28) of zero new summaries — worse than any prior incident, and directly attributable to a fix that existed only in conversation history, not in the repository. Fixed by actually merging all of parts 3 and 4's code, and replacing the retired model with a verified working one (`nvidia/nemotron-3-ultra-550b-a55b:free`). The lesson that mattered most here wasn't technical: verifying a fix and shipping a fix are two different claims, and only one of them protects production.
+
+## Independent health monitoring
+
+Every incident above was invisible for days to weeks because the only thing checking "is this working" was the pipeline itself — and a pipeline that silently does nothing can still report success. `monitor/` is a small Cloudflare Worker (TypeScript) that checks production health from the outside, every 30 minutes, by reading the real database state the pipeline leaves behind — it never re-runs ingestion or summarization itself.
+
+It runs on Cloudflare specifically, not another GitHub Actions workflow: a monitor on the same platform as the thing it watches would go dark together with it in a platform-wide GitHub Actions outage. Genuine redundancy needs a genuinely separate platform.
+
+Checks, with thresholds calibrated against this page's own measured ingestion cadence (median ~2.3h between runs, p90 ~5h, worst observed ~45h) rather than the nominal 15-minute schedule:
+
+- Last completed ingestion job older than 24h
+- Oldest still-pending article older than 48h (survives a full quota-exhausted day without a false alarm)
+- More processing failures than successes in the trailing 24h
+- Pending backlog strictly growing across 3 consecutive checks (remembered in Workers KV between runs)
+
+On any failed check, it posts to a Slack webhook. Uses a dedicated read-only Postgres role (`techdigest_monitor`, `backend/scripts/create_monitor_role.py`) rather than the app's own read-write credential — a third deployed system holding the same powerful credential as the main app would be a needless increase in blast radius if it ever leaked. Full setup: `monitor/README.md`.

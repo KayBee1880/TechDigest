@@ -1,0 +1,12 @@
+name = "techdigest-monitor"
+main = "src/index.ts"
+compatibility_date = "2024-11-01"
+
+[triggers]
+# Every 30 minutes. Secrets (DATABASE_URL, SLACK_WEBHOOK_URL) are set via
+# `wrangler secret put`, not here - see monitor/README.md.
+crons = ["*/30 * * * *"]
+
+[[kv_namespaces]]
+binding = "BACKLOG_HISTORY"
+id = "REPLACE_WITH_REAL_KV_NAMESPACE_ID"

@@ -80,6 +80,7 @@ Full data flow, failure handling, and the deduplication strategy: [docs/architec
 | Frontend testing | Vitest, React Testing Library | Query components the way a user would, not by implementation detail |
 | CI/CD | GitHub Actions (Ruff, pytest, ESLint, `tsc`, Vitest, Docker build) | Every PR runs lint + tests + a real container build before merge |
 | Deployment | Vercel (frontend), Render (backend API), Neon (Postgres), GitHub Actions (scheduled ingestion) | Free-tier hosting throughout; production trades the persistent Celery worker for a scheduled job — see [docs/deployment.md](docs/deployment.md) |
+| Monitoring | Cloudflare Workers + Cron Triggers (TypeScript) | Independent, read-only health checks on a separate platform from the ingestion pipeline it watches, so a GitHub-wide outage can't take down both together |
 
 ## Roadmap
 
