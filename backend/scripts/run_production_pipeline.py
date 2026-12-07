@@ -76,6 +76,11 @@ def summarize_one(article: Article, clients: list) -> bool | None:
             print(f"{article.id}: {article.title!r} -> {article.category} (via {client.name})")
             return True
         except Exception as exc:
+            # SummarizationService.summarize() commits - a failure there (e.g. a real
+            # database-level error) leaves the session in a broken, rolled-back state that
+            # raises PendingRollbackError on the very next use. Roll back immediately so the
+            # next client attempt, or the ProcessingFailure write below, can actually run.
+            db.session.rollback()
             last_exc = exc
 
     db.session.add(
