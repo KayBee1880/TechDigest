@@ -5,6 +5,13 @@ on:
     - cron: "*/15 * * * *"
   workflow_dispatch: {}
 
+# Overlapping runs (a manual trigger racing the schedule, or several manual triggers close
+# together) can both select the same pending article before either commits, hitting a real
+# database unique-constraint violation - queue instead of running concurrently.
+concurrency:
+  group: production-ingestion
+  cancel-in-progress: false
+
 jobs:
   ingest:
     runs-on: ubuntu-latest

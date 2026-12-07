@@ -4,7 +4,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 from app.extensions import db
-from app.models import Article, ArticleSource, ProcessingFailure
+from app.models import Article, ArticleSource, ProcessingFailure, Summary
 from app.utils.time import utc_now
 from scripts import run_production_pipeline as pipeline
 
@@ -240,6 +240,31 @@ def test_summarize_one_logs_failure_when_every_client_in_the_chain_fails(mock_se
     assert article.summary_status == "pending"
     failure = ProcessingFailure.query.filter_by(article_id=article.id).one()
     assert "fallback down too" in failure.error_message
+
+
+@patch("scripts.run_production_pipeline.SummarizationService")
+def test_summarize_one_recovers_after_a_real_database_error_mid_attempt(mock_service_cls, app):
+    # Regression test for a real production crash: two concurrent runs both selected the
+    # same pending article before either committed, and the loser's attempt to insert a
+    # Summary hit the real "summaries_article_id_key" unique constraint. Reproduced here
+    # with a real conflicting row and a real failing commit, not a generic mocked
+    # exception - a plain RuntimeError wouldn't have left the session needing a rollback.
+    source = _make_source()
+    article = _make_article(source, "a")
+    db.session.add(Summary(article_id=article.id, provider="other", model_name="other"))
+    db.session.commit()
+
+    def fake_summarize(a):
+        db.session.add(Summary(article_id=a.id, provider="workers_ai", model_name="m"))
+        db.session.commit()  # raises IntegrityError: real unique constraint violation
+
+    mock_service_cls.return_value.summarize.side_effect = fake_summarize
+
+    result = pipeline.summarize_one(article, [Mock()])
+
+    assert result is False
+    failure = ProcessingFailure.query.filter_by(article_id=article.id).one()
+    assert "duplicate key" in failure.error_message.lower()
 
 
 @patch("scripts.run_production_pipeline.build_fallback_client")
