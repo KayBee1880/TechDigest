@@ -12,8 +12,12 @@ from app.services.summarization_service import SummarizationService
 
 MAX_ATTEMPTS = 5
 # A static ceiling, kept deliberately conservative: it's the fallback for when the live
-# quota check below can't run at all, not the primary mechanism for respecting it.
-MAX_SUMMARIES_PER_RUN = 10
+# quota check below can't run at all, not the primary mechanism for respecting it. The
+# real per-run limit in the common case is still `remaining` (today's actual leftover
+# OpenRouter quota) via budget = min(this, remaining) below - raised to match OpenRouter's
+# own 50/day cap rather than trickling 10 at a time, since GitHub's cron is now firing only
+# ~2x/day and 10/run left most of each day's real quota unused while articles piled up.
+MAX_SUMMARIES_PER_RUN = 50
 # Used only when the primary provider's quota is known exhausted and a fallback is
 # configured - Workers AI's real, measured cost for this workload (~2-3 neurons/call
 # against a 10,000/day budget) leaves far more headroom than OpenRouter's 50/day ever
