@@ -30,25 +30,25 @@ This is built in deliberate, documented milestones, not as fast as possible — 
 - **Naive approach, documented, then the fix.** Every non-trivial design decision in [docs/architecture.md](docs/architecture.md) is written as: the simple version, why it breaks, and the actual fix — not just the end result presented as obvious.
 - **Database-enforced guarantees, not just application checks.** Article deduplication has a fast application-side check, but the real guarantee is a database-level unique constraint with proper race-condition handling — verified with a test that simulates the race, not just trusted.
 - **Deliberate scope boundaries.** Features explicitly out of scope for now (recommendations, multi-language, notifications) are documented as decisions in [docs/project-definition.md](docs/project-definition.md), not silently absent.
-- **Tests where they earn their keep.** 103 backend tests (`pytest`) plus 9 frontend tests (Vitest + React Testing Library), zero live network calls anywhere — all external HTTP (including the AI provider) is mocked — with the trickier backend logic (dedup, race handling, retry/backoff, task idempotency, per-user bookmark scoping) actually exercised against a real Postgres test database, not faked.
+- **Tests where they earn their keep.** 116 backend tests (`pytest`) plus 9 frontend tests (Vitest + React Testing Library), zero live network calls anywhere — all external HTTP (including the AI provider) is mocked — with the trickier backend logic (dedup, race handling, retry/backoff, task idempotency, per-user bookmark scoping) actually exercised against a real Postgres test database, not faked.
 
 ## What's actually working right now
 
 - A Flask REST API (app factory, environment-based config, health check)
 - A seven-table PostgreSQL schema (articles, sources, summaries, bookmarks, users, ingestion jobs, processing failures) with Alembic migrations applied
 - An ingestion pipeline pulling real articles from the Hacker News API and three RSS feeds (TechCrunch, Ars Technica, The Verge), normalized into one common shape and deduplicated by canonical URL and title hash
-- Asynchronous processing: a Celery worker + Beat scheduler (ingestion runs on a 15-minute schedule) with an AI-generated summary produced per article, retried with exponential backoff on failure and tracked in `processing_failures` — Ollama locally, OpenRouter in production, swappable via one env var with no application-code changes
+- Asynchronous processing: a Celery worker + Beat scheduler (ingestion runs on a 15-minute schedule) with an AI-generated summary produced per article, retried with exponential backoff on failure and tracked in `processing_failures` — Ollama locally, OpenRouter in production with Cloudflare Workers AI as an automatic fallback once OpenRouter's free-tier quota is exhausted, swappable via env vars with no application-code changes
 - AI-based category classification: each article is classified into one of nine CS-field categories in the same AI call that generates its summary, filterable via the API
 - REST API: article listing with pagination/source/category filter/keyword search, article detail, JWT-based registration/login, and bookmarks CRUD (with personal notes) scoped per user — all request/response validation and serialization via Marshmallow
 - A React + TypeScript frontend with an editorial visual design and a light/dark theme toggle: feed (search + category filter + pagination), article detail with bookmarking and inline notes, saved articles, login/register — talking to the real API via React Query, styled with Tailwind CSS
 - The feed only ever shows articles with a completed AI summary and category — nothing half-processed is ever shown as if it were finished
-- 103 backend tests (`pytest`) + 9 frontend tests (Vitest + RTL), all external HTTP mocked
+- 116 backend tests (`pytest`) + 9 frontend tests (Vitest + RTL), all external HTTP mocked
 - A full local dev stack (Postgres, Redis, backend, worker, beat, Ollama) via one `docker compose up`
 - CI on every PR (GitHub Actions): Ruff + pytest against a real Postgres service container, ESLint + `tsc` + Vitest, and a Docker image build check
 
 ## Architecture
 
-**Current state** — what's actually running, matching the target state below in full:
+**Local dev** — the full async design actually running in this repo's own `docker-compose` stack, not a simplified version of it. Production's real topology differs (no Celery/Redis there at all) — see the callout above and [docs/deployment.md](docs/deployment.md):
 
 ```mermaid
 flowchart LR
@@ -65,6 +65,20 @@ flowchart LR
 
 Full data flow, failure handling, and the deduplication strategy: [docs/architecture.md](docs/architecture.md).
 
+**Production** — the actual deployed topology behind the live demo link above: no Celery, no Redis, no persistent worker. A scheduled script does ingestion and summarization directly, with an automatic AI fallback and an independent health monitor. Full reasoning and incident history: [docs/deployment.md](docs/deployment.md).
+
+```mermaid
+flowchart LR
+    Sources["HN API + RSS feeds"] --> Pipeline["GitHub Actions cron<br/>run_production_pipeline.py"]
+    Pipeline --> PG[("Neon PostgreSQL")]
+    Pipeline -->|primary| OR["OpenRouter"]
+    Pipeline -.->|fallback| WAI["Cloudflare Workers AI"]
+    PG --> API["Render: Flask API"]
+    API --> FE["Vercel: React frontend"]
+    Monitor["Cloudflare Worker<br/>cron, 30 min"] -.->|read-only| PG
+    Monitor -.->|alert| Slack["Slack"]
+```
+
 ## Tech stack
 
 | Layer | In use today | Why |
@@ -72,7 +86,7 @@ Full data flow, failure handling, and the deduplication strategy: [docs/architec
 | Backend | Flask, SQLAlchemy, Alembic | App factory pattern for clean test isolation; migrations instead of hand-run SQL |
 | Database | PostgreSQL | Real foreign keys, unique constraints, and transactions — the data is genuinely relational |
 | Ingestion | `requests`, `feedparser` | Standard, well-tested HTTP and feed-parsing libraries over hand-rolled parsing |
-| Async processing | Celery + Redis, `AIProviderClient` (Ollama default, swappable) | Decouples slow/unreliable ingestion and AI calls from the request-response cycle |
+| Async processing | Celery + Redis, `AIProviderClient` (Ollama default, swappable; production chains OpenRouter with Cloudflare Workers AI as an automatic fallback) | Decouples slow/unreliable ingestion and AI calls from the request-response cycle |
 | Testing | Pytest, `unittest.mock` | Full suite runs with zero live network calls |
 | Local dev | Docker Compose | One-command Postgres + Redis + backend + worker + beat + Ollama for local development |
 | API validation | Marshmallow, PyJWT | Request/response schemas; JWT for stateless auth |
